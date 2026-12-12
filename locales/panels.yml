@@ -1131,3 +1131,131 @@ udp_session:
   hint_established:
     zh-CN: 会话已建立
     en: Session established
+
+udp_probe:
+  open:
+    zh-CN: 槽位检查
+    en: Slot checks
+  title:
+    zh-CN: 会话槽检查
+    en: Session slot checks
+  run:
+    zh-CN: 运行
+    en: Run
+  run_all:
+    zh-CN: 全部运行
+    en: Run all
+  stop:
+    zh-CN: 停止
+    en: Stop
+  col_check:
+    zh-CN: 检查
+    en: Check
+  col_expect:
+    zh-CN: 期望
+    en: Expected
+  col_observed:
+    zh-CN: 观察
+    en: Observed
+  col_verdict:
+    zh-CN: 结论
+    en: Verdict
+  col_time:
+    zh-CN: 时间
+    en: Time
+  c01_title:
+    zh-CN: C01 同一端口
+    en: "C01: same port"
+  c01_expect:
+    zh-CN: 第二次握手得到 CHALLENGE 与 SESSION_OK；key2 的 CLOSE timeout 在 29–35 秒内到达；key1 的不到
+    en: "Second handshake gets CHALLENGE and SESSION_OK; CLOSE timeout for key2 arrives within 29–35 s; CLOSE for key1 does not"
+  c02_title:
+    zh-CN: C02 新端口
+    en: "C02: new port"
+  c02_expect:
+    zh-CN: 三次 CLOSE timeout，各在自己的 RESPONSE 之后 29–35 秒内
+    en: "Three CLOSE timeouts, each within 29–35 s of its own RESPONSE"
+  c14_title:
+    zh-CN: C14 迟到的 SESSION_OK
+    en: "C14: late SESSION_OK"
+  c14_expect:
+    zh-CN: 机器用 SESSION_OK1 的 id 和第二次 challenge 的密钥进入会话
+    en: "The machine opens the session with SESSION_OK1's id and the second challenge's key"
+  verdict_pass:
+    zh-CN: 通过
+    en: Pass
+  verdict_fail:
+    zh-CN: 未通过
+    en: Fail
+  verdict_inconclusive:
+    zh-CN: 不充分
+    en: Inconclusive
+  verdict_reproduced:
+    zh-CN: 已复现
+    en: Reproduced
+  verdict_not_reproduced:
+    zh-CN: 未复现
+    en: Not reproduced
+  reason_tab:
+    zh-CN: 标签页已连接
+    en: The tab is connected
+  reason_rate:
+    zh-CN: 触发限速
+    en: Rate limited
+  reason_max:
+    zh-CN: 会话表已满
+    en: Session table full
+  reason_close:
+    zh-CN: 未见 key2 的 CLOSE
+    en: "CLOSE for key2 did not arrive"
+  reason_handshake:
+    zh-CN: 握手未完成
+    en: Handshake did not finish
+  yes:
+    zh-CN: 是
+    en: "yes"
+  no:
+    zh-CN: 否
+    en: "no"
+  obs_c01:
+    zh-CN: "CHALLENGE2 %{challenge2}，SESSION_OK2 %{session_ok2}，CLOSE key1 %{close_key1}，CLOSE key2 %{close_key2}"
+    en: "CHALLENGE2 %{challenge2}, SESSION_OK2 %{session_ok2}, CLOSE key1 %{close_key1}, CLOSE key2 %{close_key2}"
+  obs_c02:
+    zh-CN: "CLOSE %{c0} %{c1} %{c2}，重试 %{retried}"
+    en: "CLOSE %{c0} %{c1} %{c2}, retried %{retried}"
+  obs_c14:
+    zh-CN: "session_id %{session_id}，密钥为第二次 challenge %{key_ok}"
+    en: "session_id %{session_id}, second-challenge key %{key_ok}"
+  log_bound:
+    zh-CN: "%{check} 本地端口 %{port}"
+    en: "%{check} local port %{port}"
+  log_wait:
+    zh-CN: "%{check} 等待限速窗口 %{secs} 秒"
+    en: "%{check} waiting %{secs} s for the hello window"
+  log_hello:
+    zh-CN: "%{check} 已发送 HELLO"
+    en: "%{check} sent HELLO"
+  log_challenge:
+    zh-CN: "%{check} 收到 CHALLENGE"
+    en: "%{check} got CHALLENGE"
+  log_session_ok:
+    zh-CN: "%{check} 收到 SESSION_OK %{session_id}"
+    en: "%{check} got SESSION_OK %{session_id}"
+  log_close:
+    zh-CN: "%{check} 收到 CLOSE timeout"
+    en: "%{check} got CLOSE timeout"
+  log_session_err:
+    zh-CN: "%{check} SESSION_ERR 0x%{code}"
+    en: "%{check} SESSION_ERR 0x%{code}"
+  log_silence:
+    zh-CN: "%{check} 3 秒内无应答"
+    en: "%{check} silent for 3 s"
+  log_cancelled:
+    zh-CN: 已停止
+    en: Stopped
+  log_empty_psk:
+    zh-CN: 预共享密钥为空，未发送
+    en: Empty pre-shared key, nothing was sent
+  log_bad_address:
+    zh-CN: 服务器地址无法解析，未发送
+    en: Server address is not a socket address, nothing was sent
