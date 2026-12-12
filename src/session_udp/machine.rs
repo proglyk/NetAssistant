@@ -2355,4 +2355,94 @@ mod tests {
             vec![("device_state".to_string(), "idle".to_string())]
         );
     }
+
+    /// A challenge proof for `nonce_a()` and a caller-chosen device nonce.
+    fn challenge_with(nonce_b: [u8; HANDSHAKE_NONCE_LEN]) -> Frame {
+        let proof_b = hmac_sha256(PSK.as_bytes(), &proof_b_input(&nonce_a(), &nonce_b));
+        Frame {
+            header: Header {
+                packet_type: PacketType::Challenge,
+                session_id: 0,
+                seq_num: 0,
+                timestamp: NOW,
+            },
+            body: Body::Challenge { nonce_b, proof_b },
+        }
+    }
+
+    /// Session key for `nonce_a()` and the given device nonce.
+    fn key_of(nonce_b: [u8; HANDSHAKE_NONCE_LEN]) -> [u8; 32] {
+        let mut salt = Vec::with_capacity(HANDSHAKE_NONCE_LEN * 2);
+        salt.extend_from_slice(&nonce_a());
+        salt.extend_from_slice(&nonce_b);
+        hkdf_sha256(PSK.as_bytes(), &salt, HKDF_INFO)
+    }
+
+    /// Device DATA encrypted with the given key. The tail is fixed so the
+    /// frame and the ciphertext share one nonce.
+    fn device_data_with_key(key: [u8; 32]) -> Frame {
+        let header = Header {
+            packet_type: PacketType::Data,
+            session_id: SESSION_ID,
+            seq_num: 1,
+            timestamp: NOW,
+        };
+        let nonce = build_nonce(SESSION_ID, DIRECTION_ESP_TO_APP, 1, [0; 5]);
+        let ciphertext = aes_gcm_encrypt(&key, &nonce, &header_bytes(&header), b"x").unwrap();
+        Frame {
+            header,
+            body: Body::Encrypted { nonce, ciphertext },
+        }
+    }
+
+    /// Today's machine accepts SESSION_OK after a second challenge and opens
+    /// the session with that challenge's key. A future fix that ignores the
+    /// late SESSION_OK must turn this red.
+    #[test]
+    fn late_session_ok_is_accepted_with_the_second_key() {
+        let now = NOW;
+        let nonce_b1 = [0xB1; HANDSHAKE_NONCE_LEN];
+        let nonce_b2 = [0xB2; HANDSHAKE_NONCE_LEN];
+        let mut m = Machine::new();
+        let hello = m.handle(
+            Command::Start {
+                nonce_a: nonce_a(),
+                psk: PSK.into(),
+                hello_retries: 1,
+            },
+            now,
+        );
+        assert!(hello.iter().any(|a| matches!(a, Action::Send(_, _))));
+        let c1 = challenge_with(nonce_b1);
+        assert!(
+            m.handle(Command::Packet(c1), now)
+                .iter()
+                .any(|a| matches!(a, Action::Send(_, _)))
+        );
+        let resent = m.handle(Command::Tick, now);
+        assert!(resent.iter().any(|a| matches!(a, Action::Send(_, _))));
+        assert!(!resent.iter().any(|a| matches!(a, Action::Failed(_))));
+        let c2 = challenge_with(nonce_b2);
+        m.handle(Command::Packet(c2), now);
+        let ok = m.handle(Command::Packet(session_ok()), now);
+        assert!(
+            ok.iter().any(
+                |a| matches!(a, Action::Established { session_id } if *session_id == SESSION_ID)
+            )
+        );
+        let wrong = device_data_with_key(key_of(nonce_b1));
+        let wrong_actions = m.handle(Command::Packet(wrong), now);
+        assert!(
+            !wrong_actions
+                .iter()
+                .any(|a| matches!(a, Action::Deliver(_)))
+        );
+        let right = device_data_with_key(key_of(nonce_b2));
+        let right_actions = m.handle(Command::Packet(right), now);
+        assert!(
+            right_actions
+                .iter()
+                .any(|a| matches!(a, Action::Deliver(p) if p == b"x"))
+        );
+    }
 }
