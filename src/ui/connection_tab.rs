@@ -35,6 +35,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::app::NetAssistantApp;
 use crate::config::connection::{
@@ -50,10 +51,12 @@ use crate::message::{
 };
 use crate::network::events::MqttPublishMeta;
 use crate::send_task::{IntervalHandle, PeriodicSource, SendTaskEntry};
+use crate::session_udp::probe::{CHECKS, ProbeRow};
 use crate::stress::engine::StressTestEngine;
 use crate::stress::{StressReport, StressStats, StressTestConfig, TabViewMode};
 use crate::ui::send_task_panel::SendTaskPanel;
 use crate::ui::stress_panel::StressPanel;
+use crate::ui::udp_probe_panel::UdpProbePanel;
 use indexmap::IndexMap;
 
 /// 消息搜索匹配重算的最小间隔。
@@ -282,6 +285,14 @@ pub struct ConnectionTabState {
     pub mqtt_history_button_bounds: Option<Bounds<Pixels>>,
     /// 订阅块局部错误红字（空 topic / 订阅失败 / 取消失败 / topic 冲突），对齐 `mqtt_publish_error`
     pub mqtt_sub_error: Option<String>,
+
+    /// Slot bench is open in place of the message list.
+    pub udp_probe_open: bool,
+    /// True from start until the runner sends Idle, so a second start cannot overlap.
+    pub udp_probe_running: bool,
+    pub udp_probe_rows: Vec<ProbeRow>,
+    pub udp_probe_log: Vec<String>,
+    pub udp_probe_cancel: Option<CancellationToken>,
 }
 
 impl ConnectionTabState {
@@ -443,6 +454,19 @@ impl ConnectionTabState {
             mqtt_history_open: false,
             mqtt_history_button_bounds: None,
             mqtt_sub_error: None,
+            udp_probe_open: false,
+            udp_probe_running: false,
+            udp_probe_rows: CHECKS
+                .iter()
+                .map(|spec| ProbeRow {
+                    id: spec.id,
+                    verdict: None,
+                    observation: None,
+                    elapsed_ms: None,
+                })
+                .collect(),
+            udp_probe_log: Vec::new(),
+            udp_probe_cancel: None,
         }
     }
 
@@ -1012,7 +1036,11 @@ impl<'a> ConnectionTab<'a> {
                 d.child(self.render_view_mode_tabs(&theme, view_mode, tab_id.clone(), cx))
             })
             // 内容区
-            .child(if view_mode == TabViewMode::Stress {
+            .child(if self.tab_state.udp_probe_open {
+                UdpProbePanel::new(tab_id.clone(), self.tab_state)
+                    .render(window, cx)
+                    .into_any_element()
+            } else if view_mode == TabViewMode::Stress {
                 StressPanel::new(tab_id.clone(), self.tab_state)
                     .render(window, cx)
                     .into_any_element()
@@ -1200,6 +1228,32 @@ impl<'a> ConnectionTab<'a> {
                             }))
                     )
             )
+            .when(is_client && is_udp_session, |column| {
+                let tab_id = tab_id.clone();
+                column.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .w_full()
+                        .bg(theme.primary)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme.primary_foreground)
+                                .child(t!("udp_probe.open").to_string()),
+                        )
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |app, _, _, cx| {
+                            if let Some(tab) = app.connection_tabs.get_mut(&tab_id) {
+                                tab.udp_probe_open = !tab.udp_probe_open;
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
             .child(
                 div()
                     .flex()

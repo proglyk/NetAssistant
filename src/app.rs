@@ -22,6 +22,10 @@ use crate::message::{MAX_KEEP_LAST, Message, MessageDirection, MessageType};
 use crate::network::events::{
     ConnectionEvent, MqttCommand, MqttPublishMeta, NetCounters, WireMessage,
 };
+use crate::network::protocol::udp_probe::{
+    ProbeBody, ProbeEvent, ProbeLog, ProbeTarget, TargetError, parse_target,
+    spawn as spawn_udp_probe,
+};
 use crate::reply::ReplyRulesStore;
 use crate::reply::model::{ReplyRule, ReplyRulesConfig};
 use crate::reply::transfer::{BundleError, MAX_BUNDLE_BYTES, MAX_BUNDLE_RULES, RuleBundle};
@@ -30,6 +34,7 @@ use crate::send_task::{
     TaskEndReason, TaskStatus, TaskTarget, TimedTaskProfile, build_periodic_config,
     build_timed_config,
 };
+use crate::session_udp::probe::{CheckId, CheckOutcome};
 use crate::stress::engine::StressTestEngine;
 use crate::stress::port_range::EphemeralPortRange;
 use crate::stress::{StressEvent, StressStats, StressTestConfig, TabViewMode};
@@ -55,6 +60,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 /// 工具箱标签页的特殊 id：不占据 connection_tabs（连接体系），仅占据一个标签栏位置
 pub const TOOLBOX_TAB_ID: &str = "__toolbox__";
@@ -236,6 +242,10 @@ pub struct NetAssistantApp {
     // 压测事件通道（引擎→UI，同 smol channel 模式）
     pub stress_event_sender: Option<Sender<StressEvent>>,
     pub stress_event_receiver: Option<Receiver<StressEvent>>,
+
+    /// Slot-bench events. They are not connection events and do not enter the journal.
+    pub probe_event_sender: Option<Sender<ProbeEvent>>,
+    pub probe_event_receiver: Option<Receiver<ProbeEvent>>,
 
     // 压测配置弹窗状态(打开时创建, 关闭时置 None)
     pub stress_config_dialog: Option<StressConfigDialogState>,
@@ -514,6 +524,7 @@ impl NetAssistantApp {
 
         // 创建压测事件通道（引擎→UI，同 smol channel 模式）
         let (stress_event_sender, stress_event_receiver) = smol_unbounded::<StressEvent>();
+        let (probe_event_sender, probe_event_receiver) = smol_unbounded::<ProbeEvent>();
 
         // 初始化网络连接管理器
         //
@@ -594,6 +605,8 @@ impl NetAssistantApp {
             net_counters: HashMap::new(),
             stress_event_sender: Some(stress_event_sender),
             stress_event_receiver: Some(stress_event_receiver),
+            probe_event_sender: Some(probe_event_sender),
+            probe_event_receiver: Some(probe_event_receiver),
             stress_config_dialog: None,
             import_file_dialog: None,
             timed_task_dialog: None,
@@ -863,6 +876,42 @@ impl NetAssistantApp {
                     let _ = app.update(async_app, |app, cx| {
                         for event in batch {
                             app.handle_stress_event(event, cx);
+                        }
+                    });
+                } else {
+                    return;
+                }
+            }
+        })
+        .detach();
+
+        let weak_app_probe = cx.entity().clone().downgrade();
+        let probe_receiver = app.probe_event_receiver.take();
+        cx.spawn(async move |_, async_app: &mut gpui_kit::AsyncApp| {
+            let receiver = match probe_receiver {
+                Some(receiver) => receiver,
+                None => return,
+            };
+            let bg = async_app.background_executor().clone();
+            loop {
+                bg.timer(Duration::from_millis(100)).await;
+                let mut batch: Vec<ProbeEvent> = Vec::with_capacity(8);
+                while let Ok(event) = receiver.try_recv() {
+                    batch.push(event);
+                    if batch.len() >= 64 {
+                        break;
+                    }
+                }
+                if batch.is_empty() {
+                    if weak_app_probe.upgrade().is_none() {
+                        return;
+                    }
+                    continue;
+                }
+                if let Some(app) = weak_app_probe.upgrade() {
+                    let _ = app.update(async_app, |app, cx| {
+                        for event in batch {
+                            app.handle_probe_event(event, cx);
                         }
                     });
                 } else {
@@ -5656,6 +5705,155 @@ impl NetAssistantApp {
                 }
             }
         }
+    }
+
+    /// Start one bench run. A running tab, an empty PSK, or a bad address does not spawn.
+    pub fn start_udp_probe(
+        &mut self,
+        tab_id: String,
+        checks: Vec<CheckId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.connection_tabs.get(&tab_id) else {
+            return;
+        };
+        if tab.udp_probe_running {
+            return;
+        }
+        let ConnectionConfig::Client(config) = &tab.connection_config else {
+            return;
+        };
+        let psk = config
+            .udp_session
+            .as_ref()
+            .map(|settings| settings.psk.clone())
+            .unwrap_or_default();
+        let host = config.server_address.clone();
+        let port = config.server_port;
+        let tab_connected = tab.is_connected;
+        let server = match parse_target(&psk, &host, port) {
+            Ok(server) => server,
+            Err(TargetError::EmptyPsk) => {
+                self.append_probe_log(&tab_id, t!("udp_probe.log_empty_psk").to_string(), cx);
+                return;
+            }
+            Err(TargetError::BadAddress) => {
+                self.append_probe_log(&tab_id, t!("udp_probe.log_bad_address").to_string(), cx);
+                return;
+            }
+        };
+        let Some(sender) = self.probe_event_sender.clone() else {
+            return;
+        };
+        let cancel = CancellationToken::new();
+        if let Some(tab) = self.connection_tabs.get_mut(&tab_id) {
+            tab.udp_probe_log.clear();
+            for row in &mut tab.udp_probe_rows {
+                if checks.contains(&row.id) {
+                    row.verdict = None;
+                    row.observation = None;
+                    row.elapsed_ms = None;
+                }
+            }
+            tab.udp_probe_cancel = Some(cancel.clone());
+            tab.udp_probe_running = true;
+        }
+        spawn_udp_probe(
+            tab_id,
+            ProbeTarget {
+                server,
+                psk,
+                tab_connected,
+            },
+            checks,
+            sender,
+            cancel,
+        );
+        cx.notify();
+    }
+
+    pub fn stop_udp_probe(&mut self, tab_id: String, _cx: &mut Context<Self>) {
+        if let Some(tab) = self.connection_tabs.get(&tab_id) {
+            if let Some(cancel) = &tab.udp_probe_cancel {
+                cancel.cancel();
+            }
+        }
+    }
+
+    fn append_probe_log(&mut self, tab_id: &str, line: String, cx: &mut Context<Self>) {
+        if let Some(tab) = self.connection_tabs.get_mut(tab_id) {
+            tab.udp_probe_log.push(line);
+            cx.notify();
+        }
+    }
+
+    pub fn handle_probe_event(&mut self, event: ProbeEvent, cx: &mut Context<Self>) {
+        let Some(tab) = self.connection_tabs.get_mut(&event.tab_id) else {
+            return;
+        };
+        match event.body {
+            ProbeBody::Log(entry) => tab.udp_probe_log.push(format_probe_log(entry)),
+            ProbeBody::Outcome(outcome) => apply_probe_outcome(tab, outcome),
+            ProbeBody::Idle => {
+                tab.udp_probe_running = false;
+                tab.udp_probe_cancel = None;
+            }
+        }
+        cx.notify();
+    }
+}
+
+fn format_probe_log(entry: ProbeLog) -> String {
+    match entry {
+        ProbeLog::Bound { check, port } => t!(
+            "udp_probe.log_bound",
+            check = check.to_string(),
+            port = port.to_string()
+        )
+        .to_string(),
+        ProbeLog::WaitHello { check, secs } => t!(
+            "udp_probe.log_wait",
+            check = check.to_string(),
+            secs = secs.to_string()
+        )
+        .to_string(),
+        ProbeLog::SentHello { check } => {
+            t!("udp_probe.log_hello", check = check.to_string()).to_string()
+        }
+        ProbeLog::GotChallenge { check } => {
+            t!("udp_probe.log_challenge", check = check.to_string()).to_string()
+        }
+        ProbeLog::GotSessionOk { check, session_id } => t!(
+            "udp_probe.log_session_ok",
+            check = check.to_string(),
+            session_id = session_id.to_string()
+        )
+        .to_string(),
+        ProbeLog::GotClose { check } => {
+            t!("udp_probe.log_close", check = check.to_string()).to_string()
+        }
+        ProbeLog::SessionErr { check, code } => t!(
+            "udp_probe.log_session_err",
+            check = check.to_string(),
+            code = format!("{code:02x}")
+        )
+        .to_string(),
+        ProbeLog::Silence { check } => {
+            t!("udp_probe.log_silence", check = check.to_string()).to_string()
+        }
+        ProbeLog::Cancelled => t!("udp_probe.log_cancelled").to_string(),
+    }
+}
+
+fn apply_probe_outcome(tab: &mut ConnectionTabState, outcome: CheckOutcome) {
+    if let Some(row) = tab
+        .udp_probe_rows
+        .iter_mut()
+        .find(|row| row.id == outcome.id)
+    {
+        row.verdict = Some(outcome.verdict);
+        row.observation = Some(outcome.observation);
+        row.elapsed_ms = Some(outcome.elapsed_ms);
     }
 }
 

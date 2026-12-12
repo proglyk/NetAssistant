@@ -7,3 +7,4 @@ pub mod send_task_panel;
 pub mod stress_panel;
 pub mod tab_container;
 pub mod toolbox_panel;
+pub mod udp_probe_panel;
